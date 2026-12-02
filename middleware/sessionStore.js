@@ -42,6 +42,13 @@ function createResilientStore(store, { logger = console, label = 'session-store'
     logger.error(`[${label}] ${method} failed; continuing without persistence: ${message}`);
   };
 
+  // EventEmitter-based stores (including express-mysql-session) may emit an
+  // 'error' event when their internal connection fails. Without a listener,
+  // Node treats that as an uncaught exception and terminates the invocation.
+  if (typeof store.on === 'function') {
+    store.on('error', (err) => logFailure('event', err));
+  }
+
   for (const method of METHODS) {
     if (typeof store[method] !== 'function') continue;
     const original = store[method].bind(store);

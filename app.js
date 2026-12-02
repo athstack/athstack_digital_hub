@@ -286,6 +286,20 @@ app.use('/api', require('./routes/api'));
 app.use('/user', (req, res) => res.redirect('/dashboard'));
 
 // ---------------------------------------------------------------------------
+// API 404 handler
+//
+// Keep unmatched /api/* requests JSON. Falling through to the HTML 404 page
+// made a missing health route look like a normal page and hid API mistakes.
+// ---------------------------------------------------------------------------
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    success: false,
+    message: 'API route not found.',
+    statusCode: 404
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 404 handler
 // ---------------------------------------------------------------------------
 app.use((req, res) => {

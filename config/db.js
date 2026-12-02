@@ -2,13 +2,35 @@ const mysql = require('mysql2/promise');
 
 const isServerless = process.env.VERCEL === '1';
 
+// Values pasted into Vercel/hosting dashboards are sometimes wrapped in
+// quotes (for example DB_PASSWORD="secret"). Treat those as formatting, not as
+// part of the credential. This is a common cause of ER_ACCESS_DENIED_ERROR.
+const normalizedEnvNames = new Set();
+
+function envString(name, fallback = '') {
+  const raw = process.env[name];
+  if (raw == null || raw === '') return fallback;
+
+  let value = String(raw).trim();
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    value = value.slice(1, -1);
+    normalizedEnvNames.add(name);
+  }
+
+  return value === '' ? fallback : value;
+}
+
 function envInt(name, fallback) {
-  const parsed = Number.parseInt(process.env[name], 10);
+  const parsed = Number.parseInt(envString(name), 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function envBool(name, fallback = false) {
-  const raw = String(process.env[name] == null ? '' : process.env[name]).trim().toLowerCase();
+  const raw = envString(name).toLowerCase();
   if (!raw) return fallback;
   if (['1', 'true', 'yes', 'on', 'required', 'require'].includes(raw)) return true;
   if (['0', 'false', 'no', 'off', 'disabled', 'disable'].includes(raw)) return false;
@@ -18,7 +40,7 @@ function envBool(name, fallback = false) {
 // Any value other than an explicit false-y value enables TLS. This supports
 // DB_SSL=true as well as provider-specific values such as "required".
 function sslRequested() {
-  const raw = String(process.env.DB_SSL || '').trim().toLowerCase();
+  const raw = envString('DB_SSL').toLowerCase();
   if (!raw) return false;
   return !['0', 'false', 'no', 'off', 'disabled', 'disable'].includes(raw);
 }
@@ -28,10 +50,10 @@ function buildSslConfig() {
 
   const config = {
     rejectUnauthorized: envBool('DB_SSL_REJECT_UNAUTHORIZED', true),
-    minVersion: (process.env.DB_SSL_MIN_VERSION || 'TLSv1.2').trim()
+    minVersion: envString('DB_SSL_MIN_VERSION', 'TLSv1.2')
   };
 
-  const ca = String(process.env.DB_SSL_CA || '').trim();
+  const ca = envString('DB_SSL_CA');
   if (ca) config.ca = ca.replace(/\\n/g, '\n');
 
   return config;
@@ -39,9 +61,10 @@ function buildSslConfig() {
 
 const sslConfig = buildSslConfig();
 
-const host = String(process.env.DB_HOST || 'localhost').trim();
-const user = String(process.env.DB_USER || 'root').trim();
-const database = String(process.env.DB_NAME || 'athstack_digital_hub').trim();
+const host = envString('DB_HOST', 'localhost');
+const user = envString('DB_USER', 'root');
+const password = envString('DB_PASSWORD');
+const database = envString('DB_NAME', 'athstack_digital_hub');
 const port = envInt('DB_PORT', 3306);
 const connectTimeoutMs = envInt('DB_CONNECT_TIMEOUT_MS', isServerless ? 8000 : 20000);
 const queryTimeoutMs = envInt('DB_QUERY_TIMEOUT_MS', isServerless ? 12000 : 30000);
@@ -51,7 +74,7 @@ const migrationsEnabled = envBool('DB_RUN_MIGRATIONS', !isServerless);
 const poolOptions = {
   host,
   user,
-  password: process.env.DB_PASSWORD || '',
+  password,
   database,
   port,
   waitForConnections: true,
@@ -230,6 +253,10 @@ function getDatabaseInfo() {
   return {
     configured: Boolean(host && user && database),
     hostConfigured: Boolean(process.env.DB_HOST),
+    userConfigured: Boolean(process.env.DB_USER),
+    passwordConfigured: Boolean(process.env.DB_PASSWORD),
+    databaseConfigured: Boolean(process.env.DB_NAME),
+    normalizedEnv: [...normalizedEnvNames],
     ssl: Boolean(sslConfig),
     sslVerify: sslConfig ? sslConfig.rejectUnauthorized : null,
     serverless: isServerless,

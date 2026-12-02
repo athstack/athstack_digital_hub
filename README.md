@@ -168,11 +168,38 @@ Uses Node.js `--watch` for automatic restarts on file changes.
 
 - Set `DB_SSL=true` for TiDB Cloud Serverless, PlanetScale, and other managed
   MySQL providers. Use `DB_SSL_CA` only when the provider requires a custom CA.
-- Serverless deployments do not run migrations during a request. Run
+- Serverless deployments do not block requests on migrations. Run
   `npm run db:migrate` from CI or a one-off environment before deploying schema
-  changes.
-- `GET /api/health` returns `200` when the app and database are reachable and
-  `503` with a safe configuration summary when the database is unavailable.
+  changes. The script reads `.env` by default; point it at another file with
+  `DOTENV_CONFIG_PATH` (for example,
+  `DOTENV_CONFIG_PATH=.env.production npm run db:migrate`).
+- `GET /api/health` is mounted before the 404 handlers and returns JSON:
+  - `200` when the connection and the public-page schema checks pass.
+  - `503` when the database is unreachable or the schema is incomplete.
+  - Safe fields include `database.code`, `errorCode`, a short `hint`, and
+    connection/pool settings. It never returns credentials, SQL, or raw server
+    messages.
+- Unmatched `/api/*` requests return a JSON `404`, never the HTML 404 page.
+- Vercel environment variable changes only take effect after a new deployment.
+  Redeploy after editing `DB_HOST`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, or
+  `DB_SSL`.
+
+#### Troubleshooting the database
+
+Read `errorCode` (or `database.code`) from `/api/health`:
+
+| Code | Meaning | Fix |
+|------|---------|-----|
+| `ER_ACCESS_DENIED_ERROR` | Username/password rejected | Re-copy `DB_USER`/`DB_PASSWORD`; TiDB Cloud usernames often include a cluster prefix such as `3xxxxxxx.root`; do not include surrounding quotes |
+| `ER_DBACCESS_DENIED_ERROR` | User cannot access `DB_NAME` | Verify `DB_NAME` and user privileges |
+| `HANDSHAKE_SSL_ERROR` | TLS negotiation failed | Set `DB_SSL=true`; set `DB_SSL_CA` if the provider requires a private CA |
+| `ECONNREFUSED` / `ETIMEDOUT` / `ENOTFOUND` | Host/port unreachable | Verify `DB_HOST`/`DB_PORT` and the provider firewall/allowlist |
+| `ER_BAD_FIELD_ERROR` / `ER_NO_SUCH_TABLE` | Schema is stale | Run `npm run db:migrate` against the production database |
+
+After fixing Vercel environment variables, redeploy and recheck
+`/api/health`. Rows with zero values on the home page are the expected fallback
+while the database is unavailable; `/shop` and `/api/search` return `503` with
+`Retry-After` instead of crashing with a 500.
 
 ## Default Accounts (from seeds.sql)
 

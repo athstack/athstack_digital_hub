@@ -10,6 +10,33 @@ const { validateCsrf } = require('../middleware/csrf');
 const { uploadProductImages, withUpload } = require('../middleware/upload');
 const db = require('../config/db');
 
+// Safe, actionable hints for the most common connection/schema failures.
+// These never include credentials, SQL, usernames, or raw server messages.
+const DB_ERROR_HINTS = {
+  ER_ACCESS_DENIED_ERROR:
+    'Authentication failed. Verify DB_USER and DB_PASSWORD in the Vercel project settings. TiDB Cloud usernames usually include a cluster prefix (for example, "3xxxxxxx.root"), and the password must be copied exactly.',
+  ER_DBACCESS_DENIED_ERROR:
+    'The database user cannot access DB_NAME. Verify DB_NAME and the user privileges in the database provider.',
+  ER_BAD_DB_ERROR:
+    'The database named by DB_NAME does not exist. Verify DB_NAME in the Vercel project settings.',
+  HANDSHAKE_SSL_ERROR:
+    'The TLS handshake failed. Set DB_SSL=true and, if the provider requires a private CA, set DB_SSL_CA.',
+  CERT_HAS_EXPIRED:
+    'The database TLS certificate has expired or cannot be verified. Check DB_SSL_CA.',
+  ECONNREFUSED:
+    'The database refused the connection. Verify DB_HOST/DB_PORT and the provider firewall or IP allowlist.',
+  ETIMEDOUT:
+    'The database connection timed out. Verify DB_HOST/DB_PORT and the provider firewall or IP allowlist.',
+  ENOTFOUND:
+    'The database hostname could not be resolved. Verify DB_HOST.',
+  EAI_AGAIN:
+    'The database hostname could not be resolved temporarily. Retry shortly or verify DB_HOST.',
+  ER_BAD_FIELD_ERROR:
+    'The database schema is out of date. Run npm run db:migrate against the production database.',
+  ER_NO_SUCH_TABLE:
+    'A required table is missing. Run npm run db:migrate against the production database.'
+};
+
 // Health check for uptime monitoring. Returns 503 while the database is down,
 // but never exposes credentials or raw connection errors.
 router.get('/health', async (req, res) => {
@@ -21,12 +48,16 @@ router.get('/health', async (req, res) => {
   // read-only schema checks when the connection itself is healthy.
   const schema = probe.ok ? await db.checkSchema({ timeoutMs: 2000 }) : null;
   const healthy = probe.ok && Boolean(schema && schema.ok);
+  const errorCode = probe.code || (schema && !schema.ok ? schema.code : null);
+  const hint = errorCode ? DB_ERROR_HINTS[errorCode] || null : null;
 
   res.status(healthy ? 200 : 503).json({
     success: healthy,
     status: healthy ? 'ok' : 'degraded',
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.round(process.uptime()),
+    ...(errorCode ? { errorCode } : {}),
+    ...(hint ? { hint } : {}),
     database: {
       ...database,
       status: probe.ok ? 'up' : 'down',
