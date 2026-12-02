@@ -164,6 +164,16 @@ npm run dev
 
 Uses Node.js `--watch` for automatic restarts on file changes.
 
+### Production / Vercel
+
+- Set `DB_SSL=true` for TiDB Cloud Serverless, PlanetScale, and other managed
+  MySQL providers. Use `DB_SSL_CA` only when the provider requires a custom CA.
+- Serverless deployments do not run migrations during a request. Run
+  `npm run db:migrate` from CI or a one-off environment before deploying schema
+  changes.
+- `GET /api/health` returns `200` when the app and database are reachable and
+  `503` with a safe configuration summary when the database is unavailable.
+
 ## Default Accounts (from seeds.sql)
 
 | Role | Email | Password |

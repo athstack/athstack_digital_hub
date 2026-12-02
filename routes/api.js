@@ -8,6 +8,34 @@ const { isAuthenticated, isActive } = require('../middleware/auth');
 const { requirePermission } = require('../middleware/rbac');
 const { validateCsrf } = require('../middleware/csrf');
 const { uploadProductImages, withUpload } = require('../middleware/upload');
+const db = require('../config/db');
+
+// Health check for uptime monitoring. Returns 503 while the database is down,
+// but never exposes credentials or raw connection errors.
+router.get('/health', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const database = db.getDatabaseInfo();
+  const probe = await db.checkDatabase({ timeoutMs: 2000 });
+
+  // A working connection does not prove the schema is present. Only run the
+  // read-only schema checks when the connection itself is healthy.
+  const schema = probe.ok ? await db.checkSchema({ timeoutMs: 2000 }) : null;
+  const healthy = probe.ok && Boolean(schema && schema.ok);
+
+  res.status(healthy ? 200 : 503).json({
+    success: healthy,
+    status: healthy ? 'ok' : 'degraded',
+    timestamp: new Date().toISOString(),
+    uptimeSeconds: Math.round(process.uptime()),
+    database: {
+      ...database,
+      status: probe.ok ? 'up' : 'down',
+      latencyMs: probe.latencyMs,
+      ...(probe.code ? { code: probe.code } : {})
+    },
+    ...(schema ? { schema } : {})
+  });
+});
 
 // Public endpoints (no auth required)
 router.get('/search', shopController.searchSuggestions);

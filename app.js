@@ -16,6 +16,7 @@ const { errorHandler } = require('./middleware/errorHandler');
 const { attachUser, refreshSessionRole } = require('./middleware/auth');
 const { loadPermissions } = require('./middleware/rbac');
 const { trackVisit } = require('./middleware/trackVisit');
+const { createResilientStore } = require('./middleware/sessionStore');
 const { formatDisplayName } = require('./helpers/displayName');
 
 const app = express();
@@ -131,7 +132,12 @@ let sessionStore;
 if (isVercel) {
   const MySQLStore = require('express-mysql-session')(session);
   const { pool } = require('./config/db');
-  sessionStore = new MySQLStore({}, pool);
+  sessionStore = createResilientStore(new MySQLStore({
+    // Session writes are best-effort during a database outage. Keep the table
+    // creation enabled so a fresh deployment can initialize itself.
+    createDatabaseTable: true,
+    disableTouch: true
+  }, pool), { label: 'mysql-session' });
 }
 
 app.use(session({

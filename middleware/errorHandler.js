@@ -45,20 +45,111 @@ function handleValidationError(err) {
 function wantsJson(req) {
   if (!req) return false;
   if (req.xhr) return true;
-  if (req.path.startsWith('/api')) return true;
+  if (req.path && req.path.startsWith('/api')) return true;
   const accept = req.headers && req.headers.accept;
   if (accept && accept.includes('application/json')) return true;
   return false;
 }
 
+// Connection, TLS, authentication and pool failures mean the service is
+// temporarily unavailable; they are not bugs in the request itself.
+const UNAVAILABLE_DB_CODES = new Set([
+  'PROTOCOL_CONNECTION_LOST',
+  'PROTOCOL_SEQUENCE_TIMEOUT',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EPIPE',
+  'POOL_CLOSED',
+  'HANDSHAKE_SSL_ERROR',
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'ER_ACCESS_DENIED_ERROR',
+  'ER_BAD_DB_ERROR',
+  'ER_CON_COUNT_ERROR',
+  'ER_TOO_MANY_USER_CONNECTIONS',
+  'ER_SERVER_SHUTDOWN',
+  'ER_LOCK_WAIT_TIMEOUT',
+  'HOME_DATA_TIMEOUT'
+]);
+
+function isUnavailableDatabaseError(err) {
+  return Boolean(err && UNAVAILABLE_DB_CODES.has(err.code));
+}
+
+function safeRedirectTarget(req) {
+  const referrer = req.get('Referrer') || req.get('Referer');
+  if (!referrer) return '/';
+
+  try {
+    const parsed = new URL(referrer, `${req.protocol}://${req.get('host') || 'localhost'}`);
+    const currentHost = req.get('host');
+    if (currentHost && parsed.host !== currentHost) return '/';
+    return `${parsed.pathname}${parsed.search}`;
+  } catch (err) {
+    return '/';
+  }
+}
+
+function fallbackErrorHtml(statusCode, message) {
+  const safeMessage = String(message)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">`
+    + `<meta name="viewport" content="width=device-width, initial-scale=1">`
+    + `<title>${statusCode} - TechBridge</title></head>`
+    + `<body style="margin:0;background:#0b1120;color:#e2e8f0;font-family:system-ui,sans-serif">`
+    + `<main style="min-height:100vh;display:grid;place-items:center;padding:24px">`
+    + `<div style="max-width:560px;text-align:center">`
+    + `<h1 style="font-size:clamp(48px,10vw,96px);margin:0;color:#38bdf8">${statusCode}</h1>`
+    + `<p style="font-size:18px;line-height:1.6">${safeMessage}</p>`
+    + `<a href="/" style="display:inline-block;margin-top:16px;padding:12px 24px;border-radius:999px;background:#38bdf8;color:#0b1120;text-decoration:none;font-weight:700">Return home</a>`
+    + `</div></main></body></html>`;
+}
+
+function sendErrorPage(res, statusCode, message, retryAfter) {
+  if (res.headersSent || res.writableEnded) {
+    if (!res.writableEnded) res.end();
+    return;
+  }
+
+  if (retryAfter) res.set('Retry-After', String(retryAfter));
+  res.status(statusCode);
+
+  res.render('500', {
+    title: statusCode === 503 ? 'Temporarily unavailable' : 'Something went wrong',
+    statusCode,
+    message,
+    retryAfter
+  }, (renderErr, html) => {
+    if (renderErr) {
+      console.error('[Error] Failed to render error page:', renderErr.message);
+      res.type('html').send(fallbackErrorHtml(statusCode, message));
+      return;
+    }
+    res.send(html);
+  });
+}
+
 /**
- * Global error handling middleware
+ * Global error handling middleware.
+ *
+ * Browser GETs get a real error page (never a redirect back to the page that
+ * just failed). State-changing form posts redirect back with a flash message.
+ * API/AJAX callers always get JSON.
  */
 function errorHandler(err, req, res, next) {
+  err = err || new Error('Unknown error');
   err.statusCode = err.statusCode || 500;
   err.status = err.status || 'error';
-
-  console.error('[Error]', err.statusCode, req.method, req.originalUrl, err.message);
 
   // MySQL duplicate entry
   if (err.code === 'ER_DUP_ENTRY') {
@@ -70,56 +161,39 @@ function errorHandler(err, req, res, next) {
     err = handleValidationError(err);
   }
 
-  // If the response has already started we cannot render or redirect.
-  if (res.headersSent) return next(err);
+  const unavailable = isUnavailableDatabaseError(err);
+  const statusCode = unavailable ? 503 : (err.statusCode || 500);
+  const retryAfter = statusCode === 503 ? 30 : null;
+  const publicMessage = unavailable
+    ? 'The service is temporarily unavailable. Please try again shortly.'
+    : (err.isOperational ? err.message : 'Something went wrong. Please try again.');
 
-  // API / AJAX callers: return JSON
+  console.error('[Error]', statusCode, req.method, req.originalUrl, err.code || '', err.message);
+
+  if (res.headersSent || res.writableEnded) {
+    // A response (or its headers) already left the app. Never attempt a
+    // redirect or second send here; doing so is what produced
+    // ERR_HTTP_HEADERS_SENT and empty 500 responses in production.
+    if (!res.writableEnded) res.end();
+    return;
+  }
+
   if (wantsJson(req)) {
-    if (err.isOperational) {
-      return res.status(err.statusCode).json({
-        success: false,
-        message: err.message,
-        statusCode: err.statusCode
-      });
-    }
-    console.error('Unexpected error:', err);
-    return res.status(500).json({
+    if (retryAfter) res.set('Retry-After', String(retryAfter));
+    return res.status(statusCode).json({
       success: false,
-      message: 'Something went wrong.',
-      statusCode: 500
+      message: publicMessage,
+      statusCode
     });
   }
 
-  const msg = err.isOperational ? err.message : 'Something went wrong. Please try again.';
-
-  // Browser GET/HEAD navigation. A page can fail for the very reason it was
-  // requested, so redirecting "back" (which resolves to the current URL when
-  // there is no Referer) creates an infinite redirect loop. That is what took
-  // the site down when the database was unreachable, so render an error page
-  // for navigations instead of redirecting.
-  if (req.method === 'GET' || req.method === 'HEAD') {
-    return res.status(err.statusCode).render('error', {
-      title: 'Something went wrong',
-      statusCode: err.statusCode,
-      message: msg
-    });
+  // Form submissions should return to the form so the user can retry.
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    try { req.flash('error', publicMessage); } catch (e) { /* session may be unavailable */ }
+    return res.redirect(safeRedirectTarget(req));
   }
 
-  // State-changing browser submissions: redirect back with a flash error, but
-  // only to a different URL than the one that just failed.
-  try { req.flash('error', msg); } catch (e) {}
-
-  let target = '/';
-  const referrer = req.get('Referrer');
-  if (referrer) {
-    try {
-      const ref = new URL(referrer, `${req.protocol}://${req.get('host')}`);
-      if (ref.pathname + ref.search !== req.originalUrl) {
-        target = ref.pathname + ref.search;
-      }
-    } catch (e) { /* ignore malformed referrer */ }
-  }
-  return res.redirect(target);
+  return sendErrorPage(res, statusCode, publicMessage, retryAfter);
 }
 
 module.exports = { AppError, errorHandler };

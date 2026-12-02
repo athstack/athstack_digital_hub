@@ -2,59 +2,249 @@ const mysql = require('mysql2/promise');
 
 const isServerless = process.env.VERCEL === '1';
 
-const enableSsl = (process.env.DB_SSL || '').trim() === 'true';
+function envInt(name, fallback) {
+  const parsed = Number.parseInt(process.env[name], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
-const sslConfig = enableSsl
-  ? { rejectUnauthorized: true }
-  : undefined;
+function envBool(name, fallback = false) {
+  const raw = String(process.env[name] == null ? '' : process.env[name]).trim().toLowerCase();
+  if (!raw) return fallback;
+  if (['1', 'true', 'yes', 'on', 'required', 'require'].includes(raw)) return true;
+  if (['0', 'false', 'no', 'off', 'disabled', 'disable'].includes(raw)) return false;
+  return fallback;
+}
 
-const host = process.env.DB_HOST || 'localhost';
+// Any value other than an explicit false-y value enables TLS. This supports
+// DB_SSL=true as well as provider-specific values such as "required".
+function sslRequested() {
+  const raw = String(process.env.DB_SSL || '').trim().toLowerCase();
+  if (!raw) return false;
+  return !['0', 'false', 'no', 'off', 'disabled', 'disable'].includes(raw);
+}
 
-const pool = mysql.createPool({
+function buildSslConfig() {
+  if (!sslRequested()) return undefined;
+
+  const config = {
+    rejectUnauthorized: envBool('DB_SSL_REJECT_UNAUTHORIZED', true),
+    minVersion: (process.env.DB_SSL_MIN_VERSION || 'TLSv1.2').trim()
+  };
+
+  const ca = String(process.env.DB_SSL_CA || '').trim();
+  if (ca) config.ca = ca.replace(/\\n/g, '\n');
+
+  return config;
+}
+
+const sslConfig = buildSslConfig();
+
+const host = String(process.env.DB_HOST || 'localhost').trim();
+const user = String(process.env.DB_USER || 'root').trim();
+const database = String(process.env.DB_NAME || 'athstack_digital_hub').trim();
+const port = envInt('DB_PORT', 3306);
+const connectTimeoutMs = envInt('DB_CONNECT_TIMEOUT_MS', isServerless ? 8000 : 20000);
+const queryTimeoutMs = envInt('DB_QUERY_TIMEOUT_MS', isServerless ? 12000 : 30000);
+const connectionLimit = envInt('DB_POOL_SIZE', isServerless ? 3 : 10);
+const migrationsEnabled = envBool('DB_RUN_MIGRATIONS', !isServerless);
+
+const poolOptions = {
   host,
-  user: process.env.DB_USER || 'root',
+  user,
   password: process.env.DB_PASSWORD || '',
-  database: process.env.DB_NAME || 'athstack_digital_hub',
-  port: parseInt(process.env.DB_PORT, 10) || 3306,
+  database,
+  port,
   waitForConnections: true,
-  connectionLimit: isServerless ? 3 : 10,
+  connectionLimit,
+  maxIdle: Math.min(connectionLimit, isServerless ? 2 : 10),
+  idleTimeout: isServerless ? 60000 : 0,
   queueLimit: 0,
+  connectTimeout: connectTimeoutMs,
   charset: 'utf8mb4',
   timezone: '+00:00',
   dateStrings: true,
   ssl: sslConfig,
   enableKeepAlive: !isServerless,
   keepAliveInitialDelay: 0
-});
+};
 
-/**
- * Test database connection
- * @returns {Promise<void>}
- */
-async function testConnection() {
-  try {
-    const connection = await pool.getConnection();
-    console.log('Database connected successfully');
-    connection.release();
-  } catch (err) {
-    console.error('Database connection failed:', err.message);
-    process.exit(1);
+// Warm serverless invocations reuse the module cache, but bundlers/runtimes may
+// still evaluate this module more than once. Caching the pool on globalThis
+// prevents a cold start from creating several pools against the same database.
+const POOL_CACHE_KEY = Symbol.for('athstack.digitalhub.mysqlPool');
+let pool = isServerless ? globalThis[POOL_CACHE_KEY] : null;
+
+if (!pool) {
+  pool = mysql.createPool(poolOptions);
+  if (isServerless) {
+    globalThis[POOL_CACHE_KEY] = pool;
+    pool.on('error', (err) => {
+      console.error('Database pool error:', err && err.message ? err.message : err);
+    });
   }
 }
 
 /**
- * Execute a query with optional parameters
+ * Test database connection.
+ * @param {{ exitOnFailure?: boolean }} options
+ * @returns {Promise<boolean>}
+ */
+async function testConnection({ exitOnFailure = true } = {}) {
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    console.log('Database connected successfully');
+    return true;
+  } catch (err) {
+    console.error('Database connection failed:', err.message);
+    if (exitOnFailure) process.exit(1);
+    return false;
+  } finally {
+    if (connection) connection.release();
+  }
+}
+
+/**
+ * Execute a query with optional parameters.
  * @param {string} sql - SQL query string
  * @param {Array} params - Query parameters
  * @returns {Promise<Array>} Query results
  */
 async function query(sql, params = []) {
   try {
-    const [results] = await pool.query(sql, params);
+    const [results] = await pool.query({
+      sql,
+      values: params,
+      timeout: queryTimeoutMs
+    });
     return results;
   } catch (err) {
     console.error('Query error:', err.message);
     throw err;
+  }
+}
+
+/**
+ * Cheap, bounded health check that never leaks connection details.
+ * @param {{ timeoutMs?: number }} options
+ * @returns {Promise<{ ok: boolean, latencyMs: number, code?: string|null }>}
+ */
+async function checkDatabase({ timeoutMs = Math.min(queryTimeoutMs, 2500) } = {}) {
+  const startedAt = Date.now();
+  let timer;
+
+  try {
+    await Promise.race([
+      query('SELECT 1'),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error('Database health check timed out');
+          err.code = 'ETIMEDOUT';
+          reject(err);
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      })
+    ]);
+    return { ok: true, latencyMs: Date.now() - startedAt };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      code: err.code || null
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Verify that the tables/joins used by the public pages still exist. `SELECT 1`
+ * proves the connection works, but not that the schema is complete. These
+ * checks are read-only and use LIMIT 0 so they stay cheap.
+ * @param {{ timeoutMs?: number }} options
+ * @returns {Promise<{ ok: boolean, check?: string, code?: string|null, latencyMs: number }>}
+ */
+async function checkSchema({ timeoutMs = Math.min(queryTimeoutMs, 2500) } = {}) {
+  const checks = [
+    {
+      name: 'products',
+      sql: `SELECT p.id
+            FROM products p
+            LEFT JOIN product_categories c ON p.category_id = c.id
+            LEFT JOIN users u ON p.technician_id = u.id
+            LIMIT 0`
+    },
+    {
+      name: 'courses',
+      sql: `SELECT tc.id
+            FROM training_courses tc
+            LEFT JOIN users u ON tc.instructor_id = u.id
+            LIMIT 0`
+    },
+    {
+      name: 'stats',
+      sql: `SELECT
+              (SELECT COUNT(*) FROM users WHERE role = 'customer') AS customers,
+              (SELECT COUNT(*) FROM products WHERE status = 'active') AS products,
+              (SELECT COUNT(*) FROM training_courses WHERE status = 'active') AS courses,
+              (SELECT COUNT(*) FROM repair_requests WHERE status = 'completed') AS repairs
+            LIMIT 0`
+    }
+  ];
+
+  const startedAt = Date.now();
+
+  for (const check of checks) {
+    let timer;
+    try {
+      await Promise.race([
+        query(check.sql),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error(`Schema check "${check.name}" timed out`);
+            err.code = 'ETIMEDOUT';
+            reject(err);
+          }, timeoutMs);
+          if (typeof timer.unref === 'function') timer.unref();
+        })
+      ]);
+    } catch (err) {
+      return {
+        ok: false,
+        check: check.name,
+        code: err.code || null,
+        latencyMs: Date.now() - startedAt
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  return { ok: true, latencyMs: Date.now() - startedAt };
+}
+
+/**
+ * Safe database configuration summary for diagnostics. No secrets are exposed.
+ */
+function getDatabaseInfo() {
+  return {
+    configured: Boolean(host && user && database),
+    hostConfigured: Boolean(process.env.DB_HOST),
+    ssl: Boolean(sslConfig),
+    sslVerify: sslConfig ? sslConfig.rejectUnauthorized : null,
+    serverless: isServerless,
+    connectionLimit,
+    connectTimeoutMs,
+    queryTimeoutMs,
+    migrationsEnabled
+  };
+}
+
+async function closePool() {
+  try {
+    await pool.end();
+  } catch (err) {
+    console.error('Failed to close database pool:', err.message);
   }
 }
 
@@ -69,25 +259,22 @@ async function queryOne(sql, params = []) {
   return rows[0];
 }
 
-async function runMigrations() {
-  const maxAttempts = 3;
+async function runMigrations({ maxAttempts = envInt('DB_MIGRATION_ATTEMPTS', 3), force = false } = {}) {
+  if (!force && !migrationsEnabled) {
+    console.log('Migration: disabled (set DB_RUN_MIGRATIONS=true to enable)');
+    return;
+  }
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let connection;
     try {
       connection = await mysql.createConnection({
-        host,
-        user: process.env.DB_USER || 'root',
-        password: process.env.DB_PASSWORD || '',
-        database: process.env.DB_NAME || 'athstack_digital_hub',
-        port: parseInt(process.env.DB_PORT, 10) || 3306,
-        charset: 'utf8mb4',
-        timezone: '+00:00',
-        ssl: sslConfig,
-        connectTimeout: 20000
+        ...poolOptions,
+        connectTimeout: connectTimeoutMs
       });
       await migrate(connection);
       console.log('Migration: complete');
-      return;
+      return true;
     } catch (err) {
       console.error('Migration check failed:', err.message);
       if (attempt < maxAttempts) {
@@ -99,6 +286,8 @@ async function runMigrations() {
       }
     }
   }
+
+  return false;
 }
 
 async function migrate(connection) {
@@ -539,6 +728,24 @@ async function migrateMarketing(connection) {
   console.log('Migration: marketing officer system ensured');
 }
 
-const whenReady = runMigrations();
+const whenReady = migrationsEnabled
+  ? runMigrations().catch((err) => {
+      // runMigrations already retries and logs; this is a final safety net so a
+      // rejected promise can never crash the serverless function.
+      console.error('Migration initialization failed:', err.message);
+    })
+  : Promise.resolve();
 
-module.exports = { pool, query, queryOne, testConnection, whenReady };
+module.exports = {
+  pool,
+  query,
+  queryOne,
+  testConnection,
+  runMigrations,
+  whenReady,
+  checkDatabase,
+  checkSchema,
+  getDatabaseInfo,
+  closePool,
+  migrationsEnabled
+};
